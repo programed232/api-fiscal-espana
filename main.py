@@ -1,180 +1,137 @@
-import os
-import re
-import secrets
-from decimal import Decimal, ROUND_HALF_UP
+import streamlit as st
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
-
-app = FastAPI(
-    title="API Fiscal y Bancaria España",
-    description=(
-        "Validación de formato y dígitos de control de DNI, NIE, CIF e IBAN españoles, "
-        "y cálculo de IVA/IRPF. No comprueba que el documento o la cuenta existan."
-    ),
-    version="1.1.0",
+st.set_page_config(
+    page_title="Calculadora de Subastas BOE España - Gastos y Rentabilidad",
+    page_icon="⚖️",
+    layout="centered",
 )
 
-LETRAS_DNI = "TRWAGMYFPDXBNJZSQVHLCKE"
-LETRAS_CONTROL_CIF = "JABCDEFGHI"
-
-TIPOS_SOCIEDAD_CIF = {
-    "A": "Sociedad Anónima (S.A.)",
-    "B": "Sociedad de Responsabilidad Limitada (S.L.)",
-    "C": "Sociedad Colectiva",
-    "D": "Sociedad Comanditaria",
-    "E": "Comunidad de Bienes / Herencia Yacente",
-    "F": "Sociedad Cooperativa",
-    "G": "Asociación / Fundación",
-    "H": "Comunidad de Propietarios",
-    "J": "Sociedad Civil",
-    "N": "Entidad Extranjera",
-    "P": "Corporación Local (Ayuntamiento/Diputación)",
-    "Q": "Organismo Público",
-    "R": "Congregación o Institución Religiosa",
-    "S": "Órgano de la Administración del Estado / CCAA",
-    "U": "Unión Temporal de Empresas (UTE)",
-    "V": "Otros tipos no definidos",
-    "W": "Establecimiento permanente de entidad no residente",
+# Tipo general orientativo de ITP para vivienda usada (%). Revisado en diciembre de 2026.
+ITP_CCAA = {
+    "Andalucía": 7.0,
+    "Aragón": 8.0,
+    "Asturias": 8.0,
+    "Baleares": 8.0,
+    "Canarias": 6.5,
+    "Cantabria": 9.0,
+    "Castilla-La Mancha": 9.0,
+    "Castilla y León": 8.0,
+    "Cataluña": 10.0,
+    "Comunidad Valenciana": 9.0,
+    "Extremadura": 8.0,
+    "Galicia": 8.0,
+    "Madrid": 6.0,
+    "Murcia": 7.75,
+    "Navarra": 6.0,
+    "País Vasco": 4.0,
+    "La Rioja": 7.0,
+    "Ceuta y Melilla": 6.0,
 }
 
-BANCOS_ESPANA = {
-    "0049": "Banco Santander",
-    "2100": "CaixaBank",
-    "0182": "BBVA",
-    "0081": "Banco Sabadell",
-    "0128": "Bankinter",
-    "2080": "Abanca",
-    "2085": "Ibercaja",
-    "2103": "Unicaja Banco",
-    "3058": "Cajamar Caja Rural",
-    "1465": "ING España",
-    "0073": "Openbank",
-    "0239": "EVO Banco",
-    "3035": "Laboral Kutxa",
+# A partir de estos importes el tipo general sube
+UMBRAL_TRAMOS = {
+    "Aragón": 400_000,
+    "Asturias": 300_000,
+    "Baleares": 400_000,
+    "Castilla y León": 250_000,
+    "Cataluña": 600_000,
+    "Comunidad Valenciana": 1_000_000,
+    "Extremadura": 360_000,
+}
+
+# (porcentaje sobre el valor de subasta, mínimo en euros)
+DEPOSITOS = {
+    "Judicial, procedimiento iniciado desde el 3/4/2025": (20.0, 1000.0),
+    "Judicial, procedimiento anterior al 3/4/2025": (5.0, 0.0),
+    "Hacienda (5 %)": (5.0, 0.0),
+    "Hacienda (10 %)": (10.0, 0.0),
+    "Notarial": (5.0, 0.0),
+}
+
+# Pon aquí la URL completa de cada producto. Los botones vacíos no se muestran.
+ENLACES = {
+    "🏠 Subastas BOE Inmuebles España": "https://apify.com/furry_chital/subastas-boe-espana-inmuebles-y-precios",
+    "🚗 Subastas BOE Vehículos y Flotas": "https://apify.com/furry_chital/subastas-boe-vehiculos-espana-coches-furgonetas-y-flotas",
+    "🏗️ Subastas BOE Maquinaria y Bienes": "https://apify.com/furry_chital/subastas-boe-bienes-muebles-y-maquinaria-espana",
+    "🏛️ Licitaciones Públicas (PLACSP)": "https://apify.com/furry_chital/licitaciones-publicas-espana-contratos-del-estado-placsp",
+    "💶 Subvenciones y Ayudas (BDNS)": "https://apify.com/furry_chital/subvenciones-y-ayudas-publicas-espana-convocatorias-bdns",
+    "🛡️ API Fiscal España (DNI/CIF/IBAN)": "https://rapidapi.com/programed232/api/api-fiscal-y-bancaria-espana-dni-nie-cif-e-iban",
 }
 
 
-class DocumentoRequest(BaseModel):
-    documento: str = Field(max_length=30)
+def euros(x):
+    """1234567.8 -> '1.234.567,80 €'"""
+    return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
 
 
-class IbanRequest(BaseModel):
-    iban: str = Field(max_length=50)
+st.title("⚖️ Calculadora de Rentabilidad en Subastas del BOE")
+st.markdown(
+    "Estima el **depósito para pujar**, el **ITP**, los gastos de adjudicación "
+    "y tu **beneficio antes de impuestos sobre la ganancia**."
+)
 
+st.divider()
 
-class ImpuestosRequest(BaseModel):
-    base_imponible: float = Field(allow_inf_nan=False, ge=-1e12, le=1e12)
-    tipo_iva: float = Field(21.0, ge=0, le=100)
-    tipo_irpf: float = Field(0.0, ge=0, le=100)
+col1, col2 = st.columns(2)
+with col1:
+    ccaa = st.selectbox("Comunidad Autónoma del inmueble", list(ITP_CCAA))
+    tipo_subasta = st.selectbox("Tipo de subasta", list(DEPOSITOS))
+    valor_subasta = st.number_input("Valor de subasta según el anuncio (€)", min_value=0.0, value=150000.0, step=5000.0)
+    valor_mercado = st.number_input("Valor real de mercado estimado (€)", min_value=5000.0, value=180000.0, step=5000.0)
+    puja = st.number_input("Tu puja máxima prevista (€)", min_value=1000.0, value=115000.0, step=2500.0)
 
+with col2:
+    tipo_itp = st.number_input(
+        "Tipo de ITP aplicable (%)", min_value=0.0, max_value=20.0,
+        value=ITP_CCAA[ccaa], step=0.25, key=f"itp_{ccaa}",
+    )
+    cargas = st.number_input("Cargas anteriores que subsisten (€)", min_value=0.0, value=0.0, step=1000.0)
+    reforma = st.number_input("Presupuesto reforma / toma de posesión (€)", min_value=0.0, value=8000.0, step=1000.0)
+    gestion = st.number_input("Registro, gestoría y testimonio (€)", min_value=0.0, value=1800.0, step=200.0)
+    gastos_venta = st.number_input("Gastos de venta posterior (€)", min_value=0.0, value=0.0, step=500.0)
 
-def comprobar_clave(x_api_key: str = Header(default="")):
-    """Exige la cabecera X-API-Key solo si existe la variable de entorno API_KEY."""
-    clave = os.getenv("API_KEY")
-    if clave and not secrets.compare_digest(x_api_key.encode(), clave.encode()):
-        raise HTTPException(status_code=401, detail="Clave de API no válida.")
+if puja > UMBRAL_TRAMOS.get(ccaa, float("inf")):
+    st.warning(f"En {ccaa} el ITP sube por tramos a partir de {euros(UMBRAL_TRAMOS[ccaa])}. Ajusta el tipo.")
 
+porcentaje, minimo = DEPOSITOS[tipo_subasta]
+deposito = max(valor_subasta * porcentaje / 100, minimo)
+cuota_itp = puja * tipo_itp / 100
+coste_total = puja + cargas + cuota_itp + gestion + reforma
+beneficio = valor_mercado - gastos_venta - coste_total
+rentabilidad = beneficio / coste_total * 100
 
-def dinero(x: Decimal) -> Decimal:
-    return x.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+st.divider()
+st.subheader("📊 Resultado del análisis financiero")
 
+m1, m2, m3 = st.columns(3)
+m1.metric(f"Depósito ({porcentaje:g} %)", euros(deposito))
+m2.metric(f"ITP ({tipo_itp:g} %)", euros(cuota_itp))
+m3.metric("Inversión total", euros(coste_total))
 
-def comprobar_nif_nie_cif(doc: str) -> dict:
-    limpio = re.sub(r"[\s\-\.]", "", doc or "").upper()
-    if len(limpio) != 9:
-        return {"valido": False, "documento": limpio, "motivo": "Debe tener exactamente 9 caracteres."}
+m4, m5 = st.columns(2)
+m4.metric("Beneficio antes de IRPF / Sociedades", euros(beneficio))
+m5.metric("Rentabilidad sobre la inversión", f"{rentabilidad:.1f} %".replace(".", ","))
 
-    # 1. DNI o NIE
-    if re.match(r"^[0-9XYZ][0-9]{7}[A-Z]$", limpio):
-        tipo = "NIE" if limpio[0] in "XYZ" else "DNI"
-        mapa_nie = {"X": "0", "Y": "1", "Z": "2"}
-        numero = mapa_nie.get(limpio[0], limpio[0]) + limpio[1:8]
-        letra_esperada = LETRAS_DNI[int(numero) % 23]
-        es_valido = limpio[8] == letra_esperada
-        return {
-            "valido": es_valido,
-            "tipo": tipo,
-            "documento": limpio,
-            "letra_control_correcta": letra_esperada,
-            "motivo": "Documento válido." if es_valido else "La letra de control no coincide.",
-        }
+if rentabilidad >= 20:
+    st.success("Margen estimado del 20 % o más. Verifica cargas y posesión antes de pujar.")
+elif rentabilidad >= 10:
+    st.info("Margen estimado moderado. Revisa bien el estado posesorio y las cargas.")
+elif rentabilidad >= 0:
+    st.warning("Margen ajustado: valora reducir tu puja máxima.")
+else:
+    st.error("Con estos datos la operación da pérdidas.")
 
-    # 2. CIF (empresas y entidades)
-    if re.match(r"^[ABCDEFGHJNPQRSUVW][0-9]{7}[0-9A-J]$", limpio):
-        letra_org = limpio[0]
-        digitos = limpio[1:8]
-        control = limpio[8]
+st.caption(
+    "El depósito es orientativo: manda el importe que figure en el anuncio, y forma parte del precio "
+    "si ganas. Ceuta y Melilla tienen bonificaciones sobre el ITP, y existen tipos reducidos según el comprador."
+)
 
-        suma_pares = sum(int(digitos[i]) for i in range(1, 7, 2))
-        suma_impares = 0
-        for i in range(0, 7, 2):
-            doble = int(digitos[i]) * 2
-            suma_impares += (doble // 10) + (doble % 10)
+activos = {texto: url for texto, url in ENLACES.items() if url}
+if activos:
+    st.divider()
+    st.subheader("🚀 Descarga listados del BOE y licitaciones en Excel/CSV")
+    columnas = st.columns(2)
+    for i, (texto, url) in enumerate(activos.items()):
+        columnas[i % 2].link_button(texto, url)
 
-        unidad = (10 - ((suma_pares + suma_impares) % 10)) % 10
-        control_num = str(unidad)
-        control_letra = LETRAS_CONTROL_CIF[unidad]
-
-        if letra_org in "NPQRSW":
-            es_valido = control == control_letra
-        elif letra_org in "ABEH":
-            es_valido = control == control_num
-        else:
-            es_valido = control in (control_num, control_letra)
-
-        return {
-            "valido": es_valido,
-            "tipo": "CIF",
-            "documento": limpio,
-            "forma_juridica": TIPOS_SOCIEDAD_CIF.get(letra_org, "Entidad jurídica"),
-            "motivo": "CIF válido." if es_valido else "Dígito o letra de control incorrectos.",
-        }
-
-    return {"valido": False, "documento": limpio, "motivo": "Formato no reconocido como DNI, NIE ni CIF."}
-
-
-@app.get("/")
-def inicio():
-    return {"estado": "activa", "servicio": "API Fiscal y Bancaria España"}
-
-
-@app.post("/validar-documento", dependencies=[Depends(comprobar_clave)])
-def validar_documento(datos: DocumentoRequest):
-    return comprobar_nif_nie_cif(datos.documento)
-
-
-@app.post("/validar-iban", dependencies=[Depends(comprobar_clave)])
-def validar_iban(datos: IbanRequest):
-    iban = re.sub(r"\s+", "", datos.iban).upper()
-    if not re.match(r"^ES[0-9]{22}$", iban):
-        return {"valido": False, "iban": iban, "motivo": "Un IBAN español debe empezar por ES y tener 24 caracteres."}
-
-    reordenado = iban[4:] + iban[:4]
-    numerico = "".join(str(ord(c) - 55) if c.isalpha() else c for c in reordenado)
-    es_valido = int(numerico) % 97 == 1
-    codigo_banco = iban[4:8]
-
-    return {
-        "valido": es_valido,
-        "iban_formateado": " ".join(iban[i:i + 4] for i in range(0, 24, 4)),
-        "codigo_entidad": codigo_banco,
-        "entidad_bancaria": BANCOS_ESPANA.get(codigo_banco, "Otra entidad financiera en España"),
-        "motivo": "IBAN español válido." if es_valido else "Dígitos de control IBAN incorrectos.",
-    }
-
-
-@app.post("/calcular-factura", dependencies=[Depends(comprobar_clave)])
-def calcular_factura(datos: ImpuestosRequest):
-    base = dinero(Decimal(str(datos.base_imponible)))
-    cuota_iva = dinero(base * Decimal(str(datos.tipo_iva)) / 100)
-    retencion_irpf = dinero(base * Decimal(str(datos.tipo_irpf)) / 100)
-    total = base + cuota_iva - retencion_irpf
-    return {
-        "base_imponible_eur": float(base),
-        "iva_porcentaje": datos.tipo_iva,
-        "cuota_iva_eur": float(cuota_iva),
-        "irpf_porcentaje": datos.tipo_irpf,
-        "retencion_irpf_eur": float(retencion_irpf),
-        "total_factura_eur": float(total),
-    }
+st.caption("Los cálculos son orientativos y no sustituyen el asesoramiento jurídico o fiscal profesional.")
